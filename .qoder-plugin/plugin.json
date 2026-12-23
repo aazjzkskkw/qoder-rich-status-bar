@@ -1,9 +1,9 @@
 {
   "name": "qoder-rich-status-bar",
   "displayName": "多段状态栏",
-  "version": "0.1.0",
-  "description": "Multi-segment real-time status bar for the current Qoder session: running state, model, turns/steps, model & tool time, tok/s, input/output tokens, cache hit rate, context usage, AI run time, credits and errors; on Windows it also docks at the bottom center of the main window. Local read-only statistics, no network.",
-  "descriptionZh": "多段实时状态栏：运行状态、模型、轮/步、模型与工具耗时、tok/s、输入/输出 token、缓存命中、上下文占用、AI 用时、积分与错误数；Windows 下同时停靠在主界面底部中间。全程本地只读统计，不联网。",
+  "version": "0.2.0",
+  "description": "Configurable multi-segment status bar for the current Qoder session, shown on two rows: running state, model, title, workspace, turns/steps, model & tool time, tok/s, input/output tokens, cache hit rate, context ring, AI run time, credits and errors. Switchable between the multi-segment bar, the classic single-row token bar and off; every segment can be toggled from the bar's right-click/gear menu or the status_bar_config tool. Local read-only statistics, no network.",
+  "descriptionZh": "可配置的多段状态栏（两行展示）：会话状态、模型、标题、工作区、轮/步、模型与工具耗时、tok/s、输入/输出 token、缓存命中、上下文圆环、AI 用时、积分与错误数；可在多段 / 旧版 Token 状态栏 / 关闭底栏之间切换，各信息段可分别开关（底栏右键或 ⚙ 菜单、status_bar_config 工具）。全程本地只读统计，不联网。",
   "author": {
     "name": "wsy (derived from qoder-token-status by Roiyaru)"
   },

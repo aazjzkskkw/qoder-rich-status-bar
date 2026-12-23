@@ -14,6 +14,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 if (-not $StatsUrl) { $StatsUrl = "http://127.0.0.1:$Port/stats" }
+$script:ConfigUrl = ($StatsUrl -replace '/stats.*$', '') + '/config'
 $script:LogPath = $LogPath
 function Write-Dbg([string]$msg) {
   if (-not $script:LogPath) { return }
@@ -223,7 +224,10 @@ $script:RingTrack = $null
 $script:RingFillPath = $null
 $script:BgBorder = $null
 $script:StatusDot = $null
+$script:TextStatus = $null
 $script:TextModel = $null
+$script:TextTitle = $null
+$script:TextWorkspace = $null
 $script:TextTurns = $null
 $script:TextTime = $null
 $script:TextSpeed = $null
@@ -233,9 +237,23 @@ $script:TextCtx = $null
 $script:TextAI = $null
 $script:TextCredits = $null
 $script:TextErrors = $null
+$script:TextSimple1 = $null
+$script:TextSimple2 = $null
+$script:TextSimple3 = $null
+$script:RingTrack2 = $null
+$script:RingFillPath2 = $null
+$script:RowRich1 = $null
+$script:RowRich2 = $null
+$script:RowSimple = $null
+$script:GearButton = $null
+$script:SegByKey = @{}
 $script:TipBorder = $null
 $script:TipText = $null
 $script:Segments = @()
+$script:Mode = "rich"
+$script:Config = $null
+$script:Menu = $null
+$script:LastStats = $null
 $script:Appearance = "dark"
 $script:FailCount = 0
 $script:HasStats = $false
@@ -296,15 +314,26 @@ $boltData = "M13,2 L5,13 H11 L10,22 L19,10 H13 Z"
 $hourglassData = "M6,3 H18 M6,21 H18 M7,3 C7,8 12,9 12,12 C12,15 7,16 7,21 M17,3 C17,8 12,9 12,12 C12,15 17,16 17,21"
 $tagData = "M20.59,13.41 L11.41,4.19 A2,2 0 0 0 10,3.6 H4.6 A1,1 0 0 0 3.6,4.6 V10 A2,2 0 0 0 4.19,11.41 L13.41,20.59 A1.5,1.5 0 0 0 15.53,20.59 L20.59,15.53 A1.5,1.5 0 0 0 20.59,13.41 Z M7.6,7.6 h.01"
 $alertData = "M12,3 L22,20 H2 Z M12,9 V14 M12,17 h.01"
+$titleData = "M4,6 H20 M4,11 H14 M4,16 H20 M4,21 H10"
+$folderData = "M3,6 H9 L11,8 H21 V19 H3 Z"
 
+# 根容器：纵向堆叠多行。rich 模式两行（会话行 + 指标行），simple 模式一行（旧版 Token 状态栏）。
 $root = [System.Windows.Controls.StackPanel]::new()
-$root.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+$root.Orientation = [System.Windows.Controls.Orientation]::Vertical
 $root.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
 $root.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-$root.Margin = [System.Windows.Thickness]::new(2, 1, 2, 1)
+$root.Margin = [System.Windows.Thickness]::new(2, 0, 2, 0)
 $script:RootScale = [System.Windows.Media.ScaleTransform]::new(1.0, 1.0)
 $root.LayoutTransform = $script:RootScale
 
+function New-Row {
+  $row = [System.Windows.Controls.StackPanel]::new()
+  $row.Orientation = [System.Windows.Controls.Orientation]::Horizontal
+  $row.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
+  $row.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+  $row.Margin = [System.Windows.Thickness]::new(0, 1, 0, 1)
+  return $row
+}
 function New-Segment {
   $seg = [System.Windows.Controls.StackPanel]::new()
   $seg.Orientation = [System.Windows.Controls.Orientation]::Horizontal
@@ -317,101 +346,192 @@ function Add-SegIcon($seg, [string]$data) {
   $icon.Margin = [System.Windows.Thickness]::new(0, 0, 5, 0)
   [void]$seg.Children.Add($icon)
 }
+function New-Ring {
+  $grid = [System.Windows.Controls.Grid]::new()
+  $grid.Width = 16
+  $grid.Height = 16
+  $grid.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+  $grid.Margin = [System.Windows.Thickness]::new(0, 0, 5, 0)
+  $canvas = [System.Windows.Controls.Canvas]::new()
+  $canvas.Width = 16
+  $canvas.Height = 16
+  $track = [System.Windows.Shapes.Ellipse]::new()
+  $track.Width = 13
+  $track.Height = 13
+  $track.StrokeThickness = 2
+  [System.Windows.Controls.Canvas]::SetLeft($track, 1.5)
+  [System.Windows.Controls.Canvas]::SetTop($track, 1.5)
+  [void]$canvas.Children.Add($track)
+  $fill = New-IconPath "" 2
+  [void]$canvas.Children.Add($fill)
+  [void]$grid.Children.Add($canvas)
+  return @{ Grid = $grid; Track = $track; Fill = $fill }
+}
+function Register-Seg([string]$key, $seg) {
+  $script:SegByKey[$key] = $seg
+  return $seg
+}
 
-# 段 1：状态点 + 运行状态 · 模型 · 思考强度
-$seg0 = New-Segment
+# ===== rich 模式 · 第 1 行：会话与状态 =====
+$script:RowRich1 = New-Row
+
+# 会话状态
+$segStatus = New-Segment
 $script:StatusDot = [System.Windows.Shapes.Ellipse]::new()
 $script:StatusDot.Width = 8
 $script:StatusDot.Height = 8
 $script:StatusDot.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
 $script:StatusDot.Margin = [System.Windows.Thickness]::new(0, 0, 6, 0)
-[void]$seg0.Children.Add($script:StatusDot)
+[void]$segStatus.Children.Add($script:StatusDot)
+$script:TextStatus = New-StatText "—"
+[void]$segStatus.Children.Add($script:TextStatus)
+[void]$script:RowRich1.Children.Add((Register-Seg "status" $segStatus))
+
+# 当前模型 + 思考强度
+$segModel = New-Segment
 $script:TextModel = New-StatText "—"
-[void]$seg0.Children.Add($script:TextModel)
-[void]$root.Children.Add($seg0)
+[void]$segModel.Children.Add($script:TextModel)
+[void]$script:RowRich1.Children.Add((Register-Seg "model" $segModel))
 
-# 段 2：仪表盘 + 轮/步
-$seg1 = New-Segment
-Add-SegIcon $seg1 $gaugeData
+# 会话标题
+$segTitle = New-Segment
+Add-SegIcon $segTitle $titleData
+$script:TextTitle = New-StatText "—"
+[void]$segTitle.Children.Add($script:TextTitle)
+[void]$script:RowRich1.Children.Add((Register-Seg "title" $segTitle))
+
+# 工作区
+$segWorkspace = New-Segment
+Add-SegIcon $segWorkspace $folderData
+$script:TextWorkspace = New-StatText "—"
+[void]$segWorkspace.Children.Add($script:TextWorkspace)
+[void]$script:RowRich1.Children.Add((Register-Seg "workspace" $segWorkspace))
+
+# 轮次与步数
+$segTurns = New-Segment
+Add-SegIcon $segTurns $gaugeData
 $script:TextTurns = New-StatText (T "— 轮 — 步" "— turns — steps")
-[void]$seg1.Children.Add($script:TextTurns)
-[void]$root.Children.Add($seg1)
+[void]$segTurns.Children.Add($script:TextTurns)
+[void]$script:RowRich1.Children.Add((Register-Seg "turns" $segTurns))
 
-# 段 3：时钟 + 模型耗时 / 工具耗时
-$seg2 = New-Segment
-Add-SegIcon $seg2 $clockData
+# 设置齿轮（左键打开状态栏设置菜单；底栏任意处右键也可打开）
+$script:GearButton = New-StatText ([string][char]0x2699)
+$script:GearButton.Margin = [System.Windows.Thickness]::new(4, 0, 0, 0)
+$script:GearButton.Cursor = [System.Windows.Input.Cursors]::Hand
+$script:GearButton.ToolTip = (T "状态栏设置（右键底栏也可打开）" "Status bar settings (right-click the bar)")
+[void]$script:RowRich1.Children.Add($script:GearButton)
+[void]$root.Children.Add($script:RowRich1)
+
+# ===== rich 模式 · 第 2 行：性能与用量 =====
+$script:RowRich2 = New-Row
+
+# 模型与工具耗时
+$segTime = New-Segment
+Add-SegIcon $segTime $clockData
 $script:TextTime = New-StatText (T "模型 — · 工具 —" "LLM — · tools —")
-[void]$seg2.Children.Add($script:TextTime)
-[void]$root.Children.Add($seg2)
+[void]$segTime.Children.Add($script:TextTime)
+[void]$script:RowRich2.Children.Add((Register-Seg "time" $segTime))
 
-# 段 4：闪电 + tok/s
-$seg3 = New-Segment
-Add-SegIcon $seg3 $boltData
+# 输出速度
+$segSpeed = New-Segment
+Add-SegIcon $segSpeed $boltData
 $script:TextSpeed = New-StatText "— tok/s"
-[void]$seg3.Children.Add($script:TextSpeed)
-[void]$root.Children.Add($seg3)
+[void]$segSpeed.Children.Add($script:TextSpeed)
+[void]$script:RowRich2.Children.Add((Register-Seg "speed" $segSpeed))
 
-# 段 5：数据库 + 输入/输出 token
-$seg4 = New-Segment
-Add-SegIcon $seg4 $databaseData
+# 输入/输出 token
+$segIO = New-Segment
+Add-SegIcon $segIO $databaseData
 $script:TextIO = New-StatText (T "入 — · 出 —" "in — · out —")
-[void]$seg4.Children.Add($script:TextIO)
-[void]$root.Children.Add($seg4)
+[void]$segIO.Children.Add($script:TextIO)
+[void]$script:RowRich2.Children.Add((Register-Seg "io" $segIO))
 
-# 段 6：缓存命中
-$seg5 = New-Segment
+# 缓存命中率
+$segCache = New-Segment
 $script:TextCache = New-StatText (T "缓存命中 —" "cache hit —")
-[void]$seg5.Children.Add($script:TextCache)
-[void]$root.Children.Add($seg5)
+[void]$segCache.Children.Add($script:TextCache)
+[void]$script:RowRich2.Children.Add((Register-Seg "cache" $segCache))
 
-# 段 7：环形进度 + 上下文占用
-$seg6 = New-Segment
-$ringGrid = [System.Windows.Controls.Grid]::new()
-$ringGrid.Width = 16
-$ringGrid.Height = 16
-$ringGrid.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-$ringGrid.Margin = [System.Windows.Thickness]::new(0, 0, 5, 0)
-$ringCanvas = [System.Windows.Controls.Canvas]::new()
-$ringCanvas.Width = 16
-$ringCanvas.Height = 16
-$script:RingTrack = [System.Windows.Shapes.Ellipse]::new()
-$script:RingTrack.Width = 13
-$script:RingTrack.Height = 13
-$script:RingTrack.StrokeThickness = 2
-[System.Windows.Controls.Canvas]::SetLeft($script:RingTrack, 1.5)
-[System.Windows.Controls.Canvas]::SetTop($script:RingTrack, 1.5)
-[void]$ringCanvas.Children.Add($script:RingTrack)
-$script:RingFillPath = New-IconPath "" 2
-[void]$ringCanvas.Children.Add($script:RingFillPath)
-[void]$ringGrid.Children.Add($ringCanvas)
-[void]$seg6.Children.Add($ringGrid)
+# 上下文圆环
+$segCtx = New-Segment
+$ringA = New-Ring
+$script:RingTrack = $ringA.Track
+$script:RingFillPath = $ringA.Fill
+[void]$segCtx.Children.Add($ringA.Grid)
 $script:TextCtx = New-StatText "—"
-[void]$seg6.Children.Add($script:TextCtx)
-[void]$root.Children.Add($seg6)
+[void]$segCtx.Children.Add($script:TextCtx)
+[void]$script:RowRich2.Children.Add((Register-Seg "context" $segCtx))
 
-# 段 8：沙漏 + AI 用时
-$seg7 = New-Segment
-Add-SegIcon $seg7 $hourglassData
+# AI 运行用时
+$segAI = New-Segment
+Add-SegIcon $segAI $hourglassData
 $script:TextAI = New-StatText (T "AI 用时 —" "AI —")
-[void]$seg7.Children.Add($script:TextAI)
-[void]$root.Children.Add($seg7)
+[void]$segAI.Children.Add($script:TextAI)
+[void]$script:RowRich2.Children.Add((Register-Seg "ai" $segAI))
 
-# 段 9：积分
-$seg8 = New-Segment
-Add-SegIcon $seg8 $tagData
+# 积分
+$segCredits = New-Segment
+Add-SegIcon $segCredits $tagData
 $script:TextCredits = New-StatText (T "积分 —" "credits —")
-[void]$seg8.Children.Add($script:TextCredits)
-[void]$root.Children.Add($seg8)
+[void]$segCredits.Children.Add($script:TextCredits)
+[void]$script:RowRich2.Children.Add((Register-Seg "credits" $segCredits))
 
-# 段 10：错误数
-$seg9 = New-Segment
-Add-SegIcon $seg9 $alertData
+# 错误数
+$segErrors = New-Segment
+Add-SegIcon $segErrors $alertData
 $script:TextErrors = New-StatText (T "错误 —" "errors —")
-[void]$seg9.Children.Add($script:TextErrors)
-[void]$root.Children.Add($seg9)
-$seg9.Margin = [System.Windows.Thickness]::new(0, 0, 2, 0)
+[void]$segErrors.Children.Add($script:TextErrors)
+$segErrors.Margin = [System.Windows.Thickness]::new(0, 0, 2, 0)
+[void]$script:RowRich2.Children.Add((Register-Seg "errors" $segErrors))
+[void]$root.Children.Add($script:RowRich2)
 
-$script:Segments = @($seg0, $seg1, $seg2, $seg3, $seg4, $seg5, $seg6, $seg7, $seg8, $seg9)
+# ===== simple 模式：旧版 Token 状态栏（单行 3 段） =====
+$script:RowSimple = New-Row
+$segS1 = New-Segment
+Add-SegIcon $segS1 $gaugeData
+$script:TextSimple1 = New-StatText (T "— 轮 — 步 · — tok/s" "— turns — steps · — tok/s")
+[void]$segS1.Children.Add($script:TextSimple1)
+[void]$script:RowSimple.Children.Add($segS1)
+$segS2 = New-Segment
+Add-SegIcon $segS2 $databaseData
+$script:TextSimple2 = New-StatText (T "— tok · 缓存命中 —" "— tok · cache hit —")
+[void]$segS2.Children.Add($script:TextSimple2)
+[void]$script:RowSimple.Children.Add($segS2)
+$segS3 = New-Segment
+$ringB = New-Ring
+$script:RingTrack2 = $ringB.Track
+$script:RingFillPath2 = $ringB.Fill
+[void]$segS3.Children.Add($ringB.Grid)
+$script:TextSimple3 = New-StatText "—"
+[void]$segS3.Children.Add($script:TextSimple3)
+$segS3.Margin = [System.Windows.Thickness]::new(0, 0, 2, 0)
+[void]$script:RowSimple.Children.Add($segS3)
+$script:RowSimple.Visibility = [System.Windows.Visibility]::Collapsed
+[void]$root.Children.Add($script:RowSimple)
+
+$script:Segments = @(
+  $segStatus, $segModel, $segTitle, $segWorkspace, $segTurns,
+  $segTime, $segSpeed, $segIO, $segCache, $segCtx, $segAI, $segCredits, $segErrors,
+  $segS1, $segS2, $segS3
+)
+
+$script:SegDefs = @(
+  @{ k = "status"; zh = "会话状态"; en = "Session status" },
+  @{ k = "model"; zh = "当前模型"; en = "Current model" },
+  @{ k = "title"; zh = "会话标题"; en = "Session title" },
+  @{ k = "workspace"; zh = "工作区"; en = "Workspace" },
+  @{ k = "turns"; zh = "轮次与步数"; en = "Turns & steps" },
+  @{ k = "time"; zh = "模型与工具耗时"; en = "Model & tool time" },
+  @{ k = "speed"; zh = "输出速度 tok/s"; en = "Output speed tok/s" },
+  @{ k = "io"; zh = "输入/输出 Token"; en = "Input/output tokens" },
+  @{ k = "cache"; zh = "缓存命中率"; en = "Cache hit rate" },
+  @{ k = "context"; zh = "上下文圆环"; en = "Context ring" },
+  @{ k = "ai"; zh = "AI 运行用时"; en = "AI run time" },
+  @{ k = "credits"; zh = "积分"; en = "Credits" },
+  @{ k = "errors"; zh = "错误数"; en = "Errors" }
+)
+$script:Row1Keys = @("status", "model", "title", "workspace", "turns")
+$script:Row2Keys = @("time", "speed", "io", "cache", "context", "ai", "credits", "errors")
 
 $win = [System.Windows.Window]::new()
 $win.WindowStyle = [System.Windows.WindowStyle]::None
@@ -423,7 +543,7 @@ $win.Topmost = $false
 $win.ResizeMode = [System.Windows.ResizeMode]::NoResize
 $win.SizeToContent = [System.Windows.SizeToContent]::WidthAndHeight
 $win.Focusable = $false
-$win.IsHitTestVisible = $false
+$win.IsHitTestVisible = $true
 $win.Left = -10000
 $win.Top = -10000
 # 不透明底色（与主题一致）：底栏比原生页脚控件宽时会盖住下方内容，避免透字。
@@ -513,6 +633,10 @@ function Apply-Appearance([string]$appearance, [double]$pct) {
   if ($pct -ge 0.95) { $script:RingFillPath.Stroke = Get-Brush "danger" $p.danger }
   elseif ($pct -ge 0.8) { $script:RingFillPath.Stroke = Get-Brush "warn" $p.warn }
   else { $script:RingFillPath.Stroke = Get-Brush "fill" $p.fill }
+  $script:RingTrack2.Stroke = Get-Brush "track" $p.track
+  if ($pct -ge 0.95) { $script:RingFillPath2.Stroke = Get-Brush "danger" $p.danger }
+  elseif ($pct -ge 0.8) { $script:RingFillPath2.Stroke = Get-Brush "warn" $p.warn }
+  else { $script:RingFillPath2.Stroke = Get-Brush "fill" $p.fill }
   $script:TipBorder.Background = Get-Brush "tipBg" $p.tipBg
   $script:TipBorder.BorderBrush = Get-Brush "tipBorder" $p.tipBorder
   $script:TipText.Foreground = Get-Brush "tipFg" $p.tipFg
@@ -576,6 +700,8 @@ function Num-OrZero($v) {
 
 function Apply-Stats($stats) {
   if ($stats.language -eq "en") { $script:Lang = "en" } elseif ($stats.language -eq "zh") { $script:Lang = "zh" }
+  $script:LastStats = $stats
+  if ($null -ne $stats.config) { $script:Config = $stats.config }
   $inv = [System.Globalization.CultureInfo]::InvariantCulture
   $turns = [Math]::Max(0, [Math]::Round((Num-OrZero $stats.turns)))
   $steps = [Math]::Max(0, [Math]::Round((Num-OrZero $stats.steps)))
@@ -596,6 +722,9 @@ function Apply-Stats($stats) {
   $modelName = if ($stats.modelDisplay) { [string]$stats.modelDisplay } elseif ($stats.model) { [string]$stats.model } else { "—" }
   $effort = if ($stats.reasoningEffort) { [string]$stats.reasoningEffort } else { "" }
   $modelTxt = if ($effort) { "$modelName · $effort" } else { $modelName }
+  $titleTxt = if ($stats.title) { [string]$stats.title } else { "—" }
+  $workspaceTxt = if ($stats.project) { [string]$stats.project } else { "—" }
+  $total = Format-Tokens (Num-OrZero $stats.totalTokens)
   $llmDur = Format-Dur (Num-OrZero $stats.genMs)
   $toolDur = Format-Dur (Num-OrZero $stats.toolMs)
   $inTok = Format-Tokens (Num-OrZero $stats.inputTokens)
@@ -606,7 +735,10 @@ function Apply-Stats($stats) {
   $errCount = [Math]::Max(0, [Math]::Round((Num-OrZero $stats.errorCount)))
 
   if ($script:Lang -eq "en") {
-    $script:TextModel.Text = "$statusTxt · $modelTxt"
+    $script:TextStatus.Text = $statusTxt
+    $script:TextModel.Text = $modelTxt
+    $script:TextTitle.Text = $titleTxt
+    $script:TextWorkspace.Text = $workspaceTxt
     $script:TextTurns.Text = "$turns turns $steps steps"
     $script:TextTime.Text = "LLM $llmDur · tools $toolDur"
     $script:TextSpeed.Text = "$speed tok/s"
@@ -615,8 +747,13 @@ function Apply-Stats($stats) {
     $script:TextAI.Text = "AI $aiDur"
     $script:TextCredits.Text = "credits $creditsTxt"
     $script:TextErrors.Text = "errors $errCount"
+    $script:TextSimple1.Text = "$turns turns $steps steps · $speed tok/s"
+    $script:TextSimple2.Text = "$total tok · cache hit $cache"
   } else {
-    $script:TextModel.Text = "$statusTxt · $modelTxt"
+    $script:TextStatus.Text = $statusTxt
+    $script:TextModel.Text = $modelTxt
+    $script:TextTitle.Text = $titleTxt
+    $script:TextWorkspace.Text = $workspaceTxt
     $script:TextTurns.Text = "$turns 轮 $steps 步"
     $script:TextTime.Text = "模型 $llmDur · 工具 $toolDur"
     $script:TextSpeed.Text = "$speed tok/s"
@@ -625,48 +762,215 @@ function Apply-Stats($stats) {
     $script:TextAI.Text = "AI 用时 $aiDur"
     $script:TextCredits.Text = "积分 $creditsTxt"
     $script:TextErrors.Text = "错误 $errCount"
+    $script:TextSimple1.Text = "$turns 轮 $steps 步 · $speed tok/s"
+    $script:TextSimple2.Text = "$total tok · 缓存命中 $cache"
   }
   $script:TextCtx.Text = $ctx
+  $script:TextSimple3.Text = $ctx
   $pctValue = 0.0
   if ($ctxPct -ne $null) { $pctValue = [double]$ctxPct }
   $script:RingFillPath.Data = Get-ArcGeometry $pctValue
+  $script:RingFillPath2.Data = Get-ArcGeometry $pctValue
   Apply-Appearance ([string]$stats.appearance) $pctValue
   $pal = $script:Palettes[$script:Appearance]
   if ($running) { $script:StatusDot.Fill = Get-Brush "ok" $pal.ok } else { $script:StatusDot.Fill = Get-Brush "idle" $pal.idle }
   if ($errCount -gt 0) { $script:TextErrors.Foreground = Get-Brush "err" $pal.danger } else { $script:TextErrors.Foreground = Get-Brush "fg" $pal.fg }
   $script:HasStats = $true
+  Apply-Config
+}
+
+function Test-SegOn($segs, [string]$key) {
+  if ($null -eq $segs) { return $true }
+  $prop = $segs.PSObject.Properties[$key]
+  if ($null -eq $prop -or $null -eq $prop.Value) { return $true }
+  return [bool]$prop.Value
+}
+
+function Apply-Config {
+  $cfg = $script:Config
+  $mode = "rich"
+  $segs = $null
+  if ($null -ne $cfg) {
+    if ($cfg.mode -eq "simple" -or $cfg.mode -eq "off" -or $cfg.mode -eq "rich") { $mode = [string]$cfg.mode }
+    $segs = $cfg.segments
+  }
+  $script:Mode = $mode
+  $vis = [System.Windows.Visibility]::Visible
+  $col = [System.Windows.Visibility]::Collapsed
+  $any1 = $false
+  $any2 = $false
+  foreach ($key in $script:Row1Keys) {
+    $on = ($mode -eq "rich") -and (Test-SegOn $segs $key)
+    if ($on) { $script:SegByKey[$key].Visibility = $vis; $any1 = $true } else { $script:SegByKey[$key].Visibility = $col }
+  }
+  foreach ($key in $script:Row2Keys) {
+    $on = ($mode -eq "rich") -and (Test-SegOn $segs $key)
+    if ($on) { $script:SegByKey[$key].Visibility = $vis; $any2 = $true } else { $script:SegByKey[$key].Visibility = $col }
+  }
+  if ($any1) { $script:RowRich1.Visibility = $vis } else { $script:RowRich1.Visibility = $col }
+  if ($any2) { $script:RowRich2.Visibility = $vis } else { $script:RowRich2.Visibility = $col }
+  if ($mode -eq "simple") { $script:RowSimple.Visibility = $vis } else { $script:RowSimple.Visibility = $col }
+}
+
+function Save-Config($newCfg) {
+  $script:Config = $newCfg
+  try {
+    $json = $newCfg | ConvertTo-Json -Depth 5 -Compress
+    $wc = [System.Net.WebClient]::new()
+    $wc.Proxy = $null
+    $wc.Encoding = [System.Text.Encoding]::UTF8
+    $wc.Headers[[System.Net.HttpRequestHeader]::ContentType] = "application/json"
+    $resp = $wc.UploadString($script:ConfigUrl, "POST", $json)
+    $wc.Dispose()
+    try {
+      $parsed = $resp | ConvertFrom-Json
+      if ($null -ne $parsed) { $script:Config = $parsed }
+    } catch { }
+  } catch {
+    Write-Dbg ("config save failed: " + $_.Exception.Message)
+  }
+  Apply-Config
+  Update-Position
+}
+
+function New-MenuItem([string]$header, [bool]$checkable, [bool]$checked, [bool]$enabled) {
+  $mi = [System.Windows.Controls.MenuItem]::new()
+  $mi.Header = $header
+  $mi.IsCheckable = $checkable
+  $mi.IsChecked = $checked
+  $mi.IsEnabled = $enabled
+  return $mi
+}
+
+function Open-SettingsMenu {
+  try {
+    if ($script:Menu -ne $null) {
+      try { $script:Menu.IsOpen = $false } catch { }
+      $script:Menu = $null
+    }
+    if ($null -eq $script:Config) { return }
+    $cfg = $script:Config
+    $curMode = [string]$cfg.mode
+    if ($curMode -ne "rich" -and $curMode -ne "simple" -and $curMode -ne "off") { $curMode = "rich" }
+    $pal = $script:Palettes[$script:Appearance]
+    $menu = [System.Windows.Controls.ContextMenu]::new()
+    $menu.Background = Get-Brush "menubg" $pal.bg
+    $menu.Foreground = Get-Brush "fg" $pal.fg
+    $menu.BorderBrush = Get-Brush "tipBorder" $pal.tipBorder
+
+    $modeDefs = @(
+      @{ m = "rich"; t = (T "多段状态栏（新版）" "Multi-segment bar") },
+      @{ m = "simple"; t = (T "旧版 Token 状态栏" "Classic token bar") },
+      @{ m = "off"; t = (T "关闭底栏（用原生）" "Hide bar (native footer)") }
+    )
+    foreach ($d in $modeDefs) {
+      $mi = New-MenuItem $d.t $true ($curMode -eq $d.m) $true
+      $mi.Foreground = $menu.Foreground
+      $mi.Tag = $d.m
+      $mi.Add_Click({
+        param($s, $e)
+        try {
+          $c = $script:Config
+          $c.mode = [string]$s.Tag
+          Save-Config $c
+          Write-Dbg ("mode -> " + [string]$s.Tag)
+        } catch { Write-Dbg ("mode click error: " + $_.Exception.Message) }
+      })
+      [void]$menu.Items.Add($mi)
+    }
+    [void]$menu.Items.Add([System.Windows.Controls.Separator]::new())
+
+    foreach ($def in $script:SegDefs) {
+      $on = Test-SegOn $cfg.segments $def.k
+      $mi = New-MenuItem (T $def.zh $def.en) $true $on ($curMode -eq "rich")
+      $mi.Foreground = $menu.Foreground
+      $mi.Tag = $def.k
+      $mi.Add_Click({
+        param($s, $e)
+        try {
+          $k = [string]$s.Tag
+          $c = $script:Config
+          $prop = $c.segments.PSObject.Properties[$k]
+          if ($null -ne $prop) { $prop.Value = [bool]$s.IsChecked }
+          else { Add-Member -InputObject $c.segments -NotePropertyName $k -NotePropertyValue ([bool]$s.IsChecked) }
+          Save-Config $c
+          Write-Dbg ("segment " + $k + " -> " + [string]$s.IsChecked)
+        } catch { Write-Dbg ("segment click error: " + $_.Exception.Message) }
+      })
+      [void]$menu.Items.Add($mi)
+    }
+    [void]$menu.Items.Add([System.Windows.Controls.Separator]::new())
+
+    $reset = New-MenuItem (T "恢复默认" "Reset to defaults") $false $false $true
+    $reset.Foreground = $menu.Foreground
+    $reset.Add_Click({
+      param($s, $e)
+      try {
+        $segMap = [ordered]@{}
+        foreach ($def in $script:SegDefs) { $segMap[$def.k] = $true }
+        $c = [pscustomobject]@{ mode = "rich"; segments = [pscustomobject]$segMap }
+        Save-Config $c
+        Write-Dbg "config reset to defaults"
+      } catch { Write-Dbg ("reset click error: " + $_.Exception.Message) }
+    })
+    [void]$menu.Items.Add($reset)
+
+    $menu.PlacementTarget = $win
+    $menu.Placement = [System.Windows.Controls.Primitives.PlacementMode]::MousePoint
+    $menu.IsOpen = $true
+    $script:Menu = $menu
+    Write-Dbg "settings menu opened"
+  } catch {
+    Write-Dbg ("menu open failed: " + $_.Exception.Message)
+  }
 }
 
 function Get-SegmentTip([int]$seg) {
   switch ($seg) {
     1 {
-      return T "运行状态（来自 Qoder 活动轮次）与当前模型、思考强度" "Running state (from Qoder active turns), current model and reasoning effort"
+      return T "会话状态：Qoder 活动轮次中存在本会话即为运行中" "Session state: running when this session has an active turn in Qoder"
     }
     2 {
-      return T "本会话的对话轮数（用户提问）与模型请求步数" "Conversation turns (user prompts) and model request steps for this session"
+      return T "当前模型与思考强度（来自 Qoder 模型档案 / 偏好）" "Current model and reasoning effort (from Qoder model profile / preferences)"
     }
     3 {
-      return T "模型各步响应耗时合计（本地估算）与工具调用耗时合计（tool_use 到 tool_result 时间戳）" "Total model response time (local estimate) and total tool call time (tool_use to tool_result timestamps)"
+      return T "会话标题" "Session title"
     }
     4 {
-      return T "输出速度：输出 token 本地估算 ÷ 各步响应耗时之和" "Output speed: locally estimated output tokens ÷ summed per-step response time"
+      return T "工作区（会话工作目录名）" "Workspace (session cwd folder name)"
     }
     5 {
-      return T "累计输入 / 输出 token（完成轮次取应用数据库真实值折算，进行中为本地估算）" "Total input / output tokens (completed turns from the app database, current turn estimated locally)"
+      return T "本会话的对话轮数（用户提问）与模型请求步数" "Conversation turns (user prompts) and model request steps for this session"
     }
     6 {
-      return T "缓存命中率（本地估算；转录带真实 usage 时用 cache_read_input_tokens）" "Cache hit rate (local estimate; uses cache_read_input_tokens when real usage is present)"
+      return T "模型各步响应耗时合计（本地估算）与工具调用耗时合计（tool_use 到 tool_result 时间戳）" "Total model response time (local estimate) and total tool call time (tool_use to tool_result timestamps)"
     }
-    7 { return (T "上下文占用" "Context usage") + $script:TipCtxDetail }
+    7 {
+      return T "输出速度：输出 token 本地估算 ÷ 各步响应耗时之和" "Output speed: locally estimated output tokens ÷ summed per-step response time"
+    }
     8 {
-      return T "各轮 AI 运行用时合计（用户提问到本轮最后一次回复；进行中轮次计到当前）" "Total AI run time over turns (prompt to last reply; running turn counted up to now)"
+      return T "累计输入 / 输出 token（完成轮次取应用数据库真实值折算，进行中为本地估算）" "Total input / output tokens (completed turns from the app database, current turn estimated locally)"
     }
     9 {
+      return T "缓存命中率（本地估算；转录带真实 usage 时用 cache_read_input_tokens）" "Cache hit rate (local estimate; uses cache_read_input_tokens when real usage is present)"
+    }
+    10 { return (T "上下文占用" "Context usage") + $script:TipCtxDetail }
+    11 {
+      return T "各轮 AI 运行用时合计（用户提问到本轮最后一次回复；进行中轮次计到当前）" "Total AI run time over turns (prompt to last reply; running turn counted up to now)"
+    }
+    12 {
       return T "本会话各步 credits 合计（来自转录中的真实 usage）" "Sum of per-step credits in this session (from real usage in the transcript)"
     }
-    10 {
+    13 {
       return T "工具结果标记为错误的次数（is_error）" "Number of tool results flagged as errors (is_error)"
     }
+    14 {
+      return T "旧版：轮数、步数与输出速度" "Classic: turns, steps and output speed"
+    }
+    15 {
+      return T "旧版：累计 token 与缓存命中率" "Classic: total tokens and cache hit rate"
+    }
+    16 { return (T "旧版：上下文占用" "Classic: context usage") + $script:TipCtxDetail }
   }
   return ""
 }
@@ -878,8 +1182,8 @@ function Update-Position {
   $flags = 0x0001 -bor 0x0004 -bor 0x0010  # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
   [void][QtsNative]::SetWindowPos($script:OverlayHwnd, [IntPtr]::Zero, $x, $y, 0, 0, $flags)
 
-  # 仅当当前视图的页头标题匹配到本地会话时才显示（初始主界面无标题、设置页标题不匹配，均隐藏）
-  if ($script:HasStats -and $script:FailCount -lt 2 -and $script:TitleMatched) {
+  # 仅当当前视图的页头标题匹配到本地会话时才显示（初始主界面无标题、设置页标题不匹配，均隐藏）；mode=off 时隐藏用原生页脚
+  if ($script:HasStats -and $script:FailCount -lt 2 -and $script:TitleMatched -and $script:Mode -ne "off") {
     Show-Overlay
     # 主窗口在前台且气泡未显示时校准行位置与缩放
     if ([DateTime]::Now -ge $script:CalibNext -and -not $script:TipShown -and [QtsNative]::GetForegroundWindow() -eq $script:QoderHwnd) {
@@ -935,6 +1239,7 @@ function Update-Hover {
     $seg = 0
     for ($i = 0; $i -lt $script:Segments.Count; $i++) {
       $el = $script:Segments[$i]
+      if ($el.Visibility -ne [System.Windows.Visibility]::Visible -or $el.ActualWidth -le 0) { continue }
       try {
         $p0 = $el.PointToScreen([System.Windows.Point]::new(0, 0))
         $p1 = $el.PointToScreen([System.Windows.Point]::new($el.ActualWidth, $el.ActualHeight))
@@ -1007,7 +1312,8 @@ $win.Add_SourceInitialized({
     $script:OverlayHwnd = $helper.Handle
     Write-Dbg "source initialized overlayHwnd=$($script:OverlayHwnd)"
     $ex = [QtsNative]::GetWindowLongPtr($script:OverlayHwnd, -20).ToInt64()
-    $ex = $ex -bor 0x00000020 -bor 0x00000080 -bor 0x08000000  # WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    # WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE；不设 WS_EX_TRANSPARENT，底栏可接收右键/齿轮点击打开设置菜单
+    $ex = $ex -bor 0x00000080 -bor 0x08000000
     [void][QtsNative]::SetWindowLongPtr($script:OverlayHwnd, -20, [IntPtr]$ex)
 
     $script:QoderHwnd = [QtsNative]::FindQoderWindow()
@@ -1049,6 +1355,15 @@ $tipWin.Add_SourceInitialized({
 $win.Add_Closed({
   Stop-Timers
   try { [void]$mutex.ReleaseMutex() } catch { }
+})
+
+# 右键底栏任意处或左键点齿轮：打开设置菜单（模式切换 + 各段开关 + 恢复默认）
+$win.Add_MouseRightButtonUp({
+  try { Open-SettingsMenu } catch { }
+})
+$script:GearButton.Add_MouseLeftButtonUp({
+  param($s, $e)
+  try { $e.Handled = $true; Open-SettingsMenu } catch { }
 })
 
 $win.Show()

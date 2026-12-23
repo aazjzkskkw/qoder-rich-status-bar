@@ -10,10 +10,11 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { getSessionStats, findSessionIdByTitle, listProjectSessions, getProjectStats, detectInterfaceLanguage } from "./stats.mjs";
+import { loadConfig, saveConfig, applyPatch, defaultConfig, SEGMENT_KEYS, MODES } from "./config.mjs";
 
 const RESOURCE_INLINE = "ui://qoder-token-status/status.html";
 const RESOURCE_VIEW = "ui://qoder-token-status/panel.html";
-const SERVER_INFO = { name: "qoder-rich-status-bar", version: "0.1.0" };
+const SERVER_INFO = { name: "qoder-rich-status-bar", version: "0.2.0" };
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const LOCAL_HTTP_PORT = Number(process.env.QODER_TOKEN_STATUS_PORT) || 47831;
@@ -117,6 +118,29 @@ const tools = [
     annotations: { readOnlyHint: true },
     _meta: { ui: { visibility: ["app"] } },
   },
+  {
+    name: "status_bar_config",
+    title: tr("状态栏设置", "Status Bar Settings"),
+    description: tr(
+      "读取或修改多段状态栏的设置：mode 为 rich（多段两行）/ simple（旧版 Token 状态栏单行）/ off（关闭底栏用原生），segments 为各信息段开关：" +
+        SEGMENT_KEYS.join(", ") +
+        "；传 reset=true 恢复默认。不传任何参数则只读取当前设置。",
+      "Read or update the status bar settings: mode is rich (multi-segment, two rows) / simple (classic single-row token bar) / off (hide bar, native footer); segments toggles: " +
+        SEGMENT_KEYS.join(", ") +
+        "; pass reset=true to restore defaults. Call with no arguments to read the current settings.",
+    ),
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: MODES },
+        segments: { type: "object", additionalProperties: { type: "boolean" } },
+        reset: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
+    _meta: {},
+  },
 ];
 
 let offersApps = false;
@@ -172,7 +196,10 @@ function describe(stats) {
 async function toolResult(sessionId) {
   const stats = await getSessionStats(sessionId);
   if (stats.sessionId && SESSION_ID_RE.test(stats.sessionId)) lastSessionId = stats.sessionId;
-  return { content: [{ type: "text", text: describe(stats) }], structuredContent: stats };
+  return {
+    content: [{ type: "text", text: describe(stats) }],
+    structuredContent: { ...stats, config: loadConfig() },
+  };
 }
 
 function metaSessionId(params) {
@@ -311,6 +338,31 @@ async function handle(request) {
             },
           });
         }
+        if (name === "status_bar_config") {
+          const keys = Object.keys(args);
+          const invalid = (msgZh, msgEn) => reply({ id, result: { isError: true, content: [{ type: "text", text: tr(msgZh, msgEn) }] } });
+          if (keys.some((key) => !["mode", "segments", "reset"].includes(key))) return invalid("参数无效：只支持 mode、segments、reset。", "Invalid arguments: only mode, segments and reset are supported.");
+          if (args.mode !== undefined && (typeof args.mode !== "string" || !MODES.includes(args.mode))) return invalid(`参数无效：mode 只能是 ${MODES.join(" / ")}。`, `Invalid arguments: mode must be one of ${MODES.join(" / ")}.`);
+          if (args.reset !== undefined && typeof args.reset !== "boolean") return invalid("参数无效：reset 必须是布尔值。", "Invalid arguments: reset must be a boolean.");
+          if (args.segments !== undefined) {
+            if (!args.segments || typeof args.segments !== "object" || Array.isArray(args.segments)) return invalid("参数无效：segments 必须是对象。", "Invalid arguments: segments must be an object.");
+            for (const [key, value] of Object.entries(args.segments)) {
+              if (!SEGMENT_KEYS.includes(key)) return invalid(`参数无效：未知信息段 ${key}。`, `Invalid arguments: unknown segment ${key}.`);
+              if (typeof value !== "boolean") return invalid(`参数无效：${key} 必须是布尔值。`, `Invalid arguments: ${key} must be a boolean.`);
+            }
+          }
+          let cfg;
+          if (args.reset === true) cfg = saveConfig(defaultConfig());
+          else if (args.mode === undefined && args.segments === undefined) cfg = loadConfig();
+          else cfg = applyPatch({ mode: args.mode, segments: args.segments });
+          const on = SEGMENT_KEYS.filter((key) => cfg.segments[key]).length;
+          const off = SEGMENT_KEYS.filter((key) => !cfg.segments[key]);
+          const text = tr(
+            `状态栏设置：模式 ${cfg.mode}；开启 ${on}/${SEGMENT_KEYS.length} 段${off.length ? `，已关闭：${off.join(", ")}` : ""}。`,
+            `Status bar settings: mode ${cfg.mode}; ${on}/${SEGMENT_KEYS.length} segments on${off.length ? `; off: ${off.join(", ")}` : ""}.`,
+          );
+          return reply({ id, result: { content: [{ type: "text", text }], structuredContent: cfg } });
+        }
         return reply({ id, result: { isError: true, content: [{ type: "text", text: tr("未知工具。", "Unknown tool.") }] } });
       } catch (error) {
         return reply({ id, result: { isError: true, content: [{ type: "text", text: tr(`读取失败：${String(error?.message ?? error)}`, `Read failed: ${String(error?.message ?? error)}`) }] } });
@@ -354,12 +406,40 @@ function startLocalServer() {
   return new Promise((resolve) => {
     const server = http.createServer(async (req, res) => {
       try {
+        const url = new URL(req.url, "http://127.0.0.1");
+        if (url.pathname === "/config") {
+          if (req.method === "GET") {
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            res.end(JSON.stringify(loadConfig()));
+            return;
+          }
+          if (req.method === "POST") {
+            let body = "";
+            req.on("data", (chunk) => {
+              body += chunk;
+              if (body.length > 16384) req.destroy();
+            });
+            await new Promise((resolve) => req.on("end", resolve));
+            let patch = null;
+            try {
+              patch = JSON.parse(body);
+            } catch {
+              patch = null;
+            }
+            const cfg = patch && typeof patch === "object" && !Array.isArray(patch) ? applyPatch(patch) : loadConfig();
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+            res.end(JSON.stringify(cfg));
+            return;
+          }
+          res.writeHead(405);
+          res.end();
+          return;
+        }
         if (req.method !== "GET") {
           res.writeHead(405);
           res.end();
           return;
         }
-        const url = new URL(req.url, "http://127.0.0.1");
         if (url.pathname === "/stats") {
           const sid = url.searchParams.get("sessionId");
           let sessionId = null;
@@ -371,7 +451,7 @@ function startLocalServer() {
           }
           const stats = await getSessionStats(sessionId);
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-          res.end(JSON.stringify(stats));
+          res.end(JSON.stringify({ ...stats, config: loadConfig() }));
           return;
         }
         res.writeHead(404);
