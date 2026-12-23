@@ -1,0 +1,14 @@
+{
+  "name": "qoder-rich-status-bar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "check": "node --check server/index.mjs && node --check server/stats.mjs && node --check app/status.js && node --check scripts/smoke.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  }
+}
