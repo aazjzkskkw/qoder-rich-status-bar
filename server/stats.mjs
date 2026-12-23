@@ -12,6 +12,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 
 const APP_ID = "com.qodercn.app.stable";
 const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af\uff00-\uffef]/g;
@@ -336,6 +337,121 @@ export function findSessionFile(sessionId) {
     }
   }
   return best ? { sessionId: best.sessionId, file: best.file } : null;
+}
+
+// WSL 会话的转录写在 Linux 发行版自己的 ~/.qoder-cn/projects 下，Windows 主目录里没有，
+// 需要经 \\wsl.localhost\<发行版>\... 访问；会话的 execution_target_json 记录了发行版名。
+const WSL_DISTRO_RE = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$/;
+const WSL_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const wslHomeCache = new Map();
+const wslProjectsCache = new Map();
+
+function wslDistroOf(executionTargetJson) {
+  if (typeof executionTargetJson !== "string" || !executionTargetJson) return null;
+  try {
+    const target = JSON.parse(executionTargetJson);
+    const host = target && target.host;
+    if (!host || host.kind !== "wsl") return null;
+    const raw = typeof host.wslDistribution === "string" && host.wslDistribution.trim() ? host.wslDistribution : host.label;
+    const distro = typeof raw === "string" ? raw.trim() : "";
+    return WSL_DISTRO_RE.test(distro) ? distro : null;
+  } catch {
+    return null;
+  }
+}
+
+function wslHome(distro) {
+  if (process.platform !== "win32") return null;
+  const now = Date.now();
+  const cached = wslHomeCache.get(distro);
+  if (cached && (cached.home || now - cached.at < 60000)) return cached.home;
+  let home = null;
+  const candidates = ["wsl.exe", path.join(process.env.SystemRoot || "C:\\Windows", "System32", "wsl.exe")];
+  for (const exe of candidates) {
+    try {
+      const out = execFileSync(exe, ["-d", distro, "--", "sh", "-c", 'printf "%s" "$HOME"'], {
+        encoding: "utf8",
+        timeout: 4000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const clean = String(out || "").trim();
+      if (clean.startsWith("/")) {
+        home = clean;
+        break;
+      }
+    } catch {
+      // try next wsl.exe candidate
+    }
+  }
+  wslHomeCache.set(distro, { home, at: now });
+  return home;
+}
+
+function wslProjectsRoot(distro) {
+  const now = Date.now();
+  const cached = wslProjectsCache.get(distro);
+  if (cached && (cached.root || now - cached.at < 60000)) return cached.root;
+  let root = null;
+  const home = wslHome(distro);
+  if (home) {
+    const parts = home.split("/").filter(Boolean);
+    for (const host of ["//wsl.localhost", "//wsl$"]) {
+      const candidate = [host, distro, ...parts, ".qoder-cn", "projects"].join("/");
+      try {
+        if (fs.statSync(candidate).isDirectory()) {
+          root = candidate;
+          break;
+        }
+      } catch {
+        // host or distro not reachable
+      }
+    }
+  }
+  wslProjectsCache.set(distro, { root, at: now });
+  return root;
+}
+
+function findWslTranscriptFile(sessionId, distro, cwd) {
+  if (!sessionId || !WSL_SESSION_ID_RE.test(sessionId) || !distro) return null;
+  const root = wslProjectsRoot(distro);
+  if (!root) return null;
+  const fileName = `${sessionId}.jsonl`;
+  if (typeof cwd === "string" && cwd) {
+    // 项目目录名与 Qoder 一致：把所有非字母数字字符替换为 "-"
+    const guessed = path.join(root, cwd.replace(/[^A-Za-z0-9]/g, "-"), fileName);
+    try {
+      if (fs.statSync(guessed).isFile()) return guessed;
+    } catch {
+      // fall through to scan
+    }
+  }
+  let projects;
+  try {
+    projects = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const project of projects) {
+    if (!project.isDirectory()) continue;
+    const candidate = path.join(root, project.name, fileName);
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // not in this project
+    }
+  }
+  return null;
+}
+
+function wslFileItem(sessionId, executionTargetJson, cwd) {
+  const distro = wslDistroOf(executionTargetJson);
+  if (!distro) return null;
+  const file = findWslTranscriptFile(sessionId, distro, cwd);
+  if (!file) return null;
+  const cleanCwd = typeof cwd === "string" ? cwd.trim().replace(/[\\/]+$/, "") : "";
+  const projectDir = cleanCwd ? cleanCwd.split(/[\\/]/).pop() : path.basename(path.dirname(file));
+  return { sessionId, file, projectDir };
 }
 
 let sqlitePromise = null;
@@ -673,22 +789,17 @@ export async function getSessionStats(requestedSessionId) {
   if (!sessionId) {
     return { ...buildSessionStats(null, emptyParse(), emptyAppDb()), cached: false, language };
   }
-  let fileStat = null;
-  if (found?.file) {
-    try {
-      fileStat = fs.statSync(found.file);
-    } catch {
-      fileStat = null;
-    }
-  }
   const db = await openAppDb();
   try {
     let appearance = "dark";
     let metaKey = "nodb";
+    let session = null;
     if (db) {
       appearance = readAppearance(db) || "dark";
       try {
-        const session = db.prepare("select title, model, updated_at from chat_sessions where session_id = ?").get(sessionId);
+        session = db
+          .prepare("select title, model, updated_at, cwd, execution_target_json from chat_sessions where session_id = ?")
+          .get(sessionId);
         const usage = db.prepare("select snapshot_json from chat_session_context_usage where session_id = ?").get(sessionId);
         const snapshotJson = usage && typeof usage.snapshot_json === "string" ? usage.snapshot_json : "";
         let compactionKey = "0";
@@ -716,13 +827,27 @@ export async function getSessionStats(requestedSessionId) {
         metaKey = "dberr";
       }
     }
+    let transcriptFile = found?.file || null;
+    if (!transcriptFile && session) {
+      const wslItem = wslFileItem(sessionId, session.execution_target_json, session.cwd);
+      if (wslItem) transcriptFile = wslItem.file;
+    }
+    let fileStat = null;
+    if (transcriptFile) {
+      try {
+        fileStat = fs.statSync(transcriptFile);
+      } catch {
+        fileStat = null;
+        transcriptFile = null;
+      }
+    }
     const fileKey = fileStat ? `${fileStat.size}|${fileStat.mtimeMs}` : "nofile";
     const fingerprint = `${fileKey}|${appearance}|${metaKey}`;
     const cachedEntry = sessionStatsCache.get(sessionId);
     if (cachedEntry && cachedEntry.fingerprint === fingerprint) {
       return { ...cachedEntry.stats, cached: true, language };
     }
-    const parsed = found?.file ? parseTranscriptFile(found.file) : null;
+    const parsed = transcriptFile ? parseTranscriptFile(transcriptFile) : null;
     const transcript = parsed || emptyParse();
     const dbData = db ? readAppDbFrom(db, sessionId) : emptyAppDb();
     dbData.appearance = appearance;
@@ -939,12 +1064,16 @@ export async function listProjectSessions(options = {}) {
         appearance = readAppearance(db) || "dark";
         const dbRows = db
           .prepare(
-            "select session_id, title, cwd, updated_at, model from chat_sessions where deleted_at is null order by updated_at desc limit 500",
+            "select session_id, title, cwd, updated_at, model, execution_target_json from chat_sessions where deleted_at is null order by updated_at desc limit 500",
           )
           .all();
         for (const row of dbRows) {
           if (!row || typeof row.session_id !== "string" || seen.has(row.session_id)) continue;
-          const fileItem = fileById.get(row.session_id);
+          let fileItem = fileById.get(row.session_id);
+          if (!fileItem) {
+            fileItem = wslFileItem(row.session_id, row.execution_target_json, row.cwd);
+            if (fileItem) fileById.set(row.session_id, fileItem);
+          }
           if (!fileItem) continue;
           const cwd = typeof row.cwd === "string" ? row.cwd : null;
           const projectKey = sessionProjectKey(cwd, fileItem.projectDir);
@@ -960,11 +1089,18 @@ export async function listProjectSessions(options = {}) {
           });
           if (rows.length >= limit) break;
         }
-        if (!targetProjectKey && currentSessionId && !seen.has(currentSessionId) && fileById.has(currentSessionId)) {
+        if (!targetProjectKey && currentSessionId && !seen.has(currentSessionId)) {
           const cur = db
-            .prepare("select session_id, title, cwd, updated_at, model from chat_sessions where session_id = ? and deleted_at is null")
+            .prepare(
+              "select session_id, title, cwd, updated_at, model, execution_target_json from chat_sessions where session_id = ? and deleted_at is null",
+            )
             .get(currentSessionId);
-          if (cur && typeof cur.session_id === "string") {
+          let curFile = cur && typeof cur.session_id === "string" ? fileById.get(cur.session_id) : null;
+          if (!curFile && cur && typeof cur.session_id === "string") {
+            curFile = wslFileItem(cur.session_id, cur.execution_target_json, cur.cwd);
+            if (curFile) fileById.set(cur.session_id, curFile);
+          }
+          if (cur && typeof cur.session_id === "string" && curFile) {
             const cwd = typeof cur.cwd === "string" ? cur.cwd : null;
             rows.unshift({
               session_id: cur.session_id,
@@ -972,7 +1108,7 @@ export async function listProjectSessions(options = {}) {
               cwd,
               model: typeof cur.model === "string" ? cur.model : null,
               updatedAtMs: Number(cur.updated_at) || 0,
-              projectKey: sessionProjectKey(cwd, fileById.get(cur.session_id).projectDir),
+              projectKey: sessionProjectKey(cwd, curFile.projectDir),
             });
             seen.add(cur.session_id);
           }

@@ -52,12 +52,8 @@ public static class QtsDpi {
 try { [void][QtsDpi]::SetProcessDpiAwarenessContext([IntPtr](-4)) } catch { }
 
 Add-Type -AssemblyName PresentationCore, PresentationFramework, WindowsBase, System.Drawing
-# UI Automation：读取主窗口顶部当前显示的会话标题，用于判断用户正在查看哪个会话（失败时自动退回最近活跃会话）。
-$script:UiaEnabled = $false
-try {
-  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-  $script:UiaEnabled = $true
-} catch { }
+# UI Automation（读取页头会话标题 / off 模式锚点）已移到后台线程 QtsBg 里执行，
+# 界面线程不再同步调用 UIA 或等待 HTTP。
 
 Add-Type @'
 using System;
@@ -200,6 +196,282 @@ public static class QtsCalib {
 }
 '@
 
+# 后台工作线程（QtsBg）：把耗时的 UI Automation 查询（页头会话标题、off 模式锚点）和
+# HTTP 取数都放到界面线程之外；界面线程的定时器只读最新快照，不再同步等网络或 UIA。
+Add-Type -ReferencedAssemblies 'System.dll','System.Core.dll','UIAutomationClient','UIAutomationTypes','WindowsBase' -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Automation;
+
+public static class QtsBg {
+  [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+  [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+  static bool RecentInput(int ms) {
+    try {
+      LASTINPUTINFO lii = new LASTINPUTINFO();
+      lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+      if (!GetLastInputInfo(ref lii)) return true;
+      uint idle = unchecked((uint)Environment.TickCount - lii.dwTime);
+      return idle < (uint)ms;
+    } catch { return true; }
+  }
+
+  static readonly object Gate = new object();
+  static Thread Worker;
+
+  public static volatile IntPtr Hwnd = IntPtr.Zero;
+  public static volatile int Port = 47831;
+  public static volatile string BaseUrl = "";
+  public static volatile bool AnchorNeeded = false;
+  public static int TitleIntervalMs = 1500;
+  public static int TitleIdleIntervalMs = 4000;
+  public static int StatsIntervalMs = 5000;
+
+  static string _title = null;
+  static int[] _anchor = null;
+  static string _statsBody = null;
+  static string _statsTitle = null;
+  static int _statsState = 0;
+  static string _statsError = null;
+  static long _statsAttempt = 0;
+  static long _statsStamp = DateTime.UtcNow.Ticks;
+
+  static bool _extValid = false;
+  static int _extLeft = 0;
+  static int _extRight = 0;
+  static long _extentLast = -1000000;
+  public static int ExtentIntervalMs = 15000;
+
+  public static void Start() {
+    if (Worker != null) return;
+    Worker = new Thread(Loop);
+    Worker.IsBackground = true;
+    Worker.Name = "QtsBgWorker";
+    Worker.Start();
+  }
+
+  static void Loop() {
+    Stopwatch sw = Stopwatch.StartNew();
+    long lastTitle = -1000000;
+    long lastStats = -1000000;
+    bool wasFg = false;
+    while (true) {
+      try {
+        long now = sw.ElapsedMilliseconds;
+        IntPtr h = Hwnd;
+        if (h != IntPtr.Zero) {
+          bool fg = GetForegroundWindow() == h;
+          if (fg && !wasFg) { lastTitle = -1000000; lastStats = -1000000; _extentLast = -1000000; }
+          wasFg = fg;
+          long titleEvery = RecentInput(2500) ? TitleIntervalMs : TitleIdleIntervalMs;
+          if (now - lastTitle >= titleEvery) {
+            lastTitle = now;
+            if (PollUi(h)) {
+              FetchStats();
+              lastStats = sw.ElapsedMilliseconds;
+            }
+          }
+          if (now - lastStats >= StatsIntervalMs) { lastStats = now; FetchStats(); }
+          if (fg && now - _extentLast >= ExtentIntervalMs) { _extentLast = now; PollExtent(h); }
+        } else {
+          wasFg = false;
+        }
+      } catch { }
+      Thread.Sleep(120);
+    }
+  }
+
+  static string ReadTitle(IntPtr h) {
+    RECT qr;
+    if (!GetWindowRect(h, out qr)) return null;
+    uint dpi = GetDpiForWindow(h);
+    if (dpi == 0) dpi = 96;
+    double scale = dpi / 96.0;
+    int topLimit = qr.Top + (int)(24 * scale);
+    int bottomLimit = qr.Top + (int)(124 * scale);
+    AutomationElement root = AutomationElement.FromHandle(h);
+    if (root == null) return null;
+    // 快路径：会话页头标题元素有固定 class，用精确匹配 FindFirst（~50ms），失败再走全量扫描
+    try {
+      Condition cText = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text);
+      Condition cCls = new PropertyCondition(AutomationElement.ClassNameProperty, "truncate text-xs font-medium text-text-primary");
+      AutomationElement t = root.FindFirst(TreeScope.Descendants, new AndCondition(cText, cCls));
+      if (t != null) {
+        System.Windows.Rect tr = t.Current.BoundingRectangle;
+        string tn = t.Current.Name;
+        if (!string.IsNullOrWhiteSpace(tn) && tr.Height > 0 && tr.Y >= topLimit && tr.Y <= bottomLimit) return tn.Trim();
+      }
+    } catch { }
+    PropertyCondition cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text);
+    CacheRequest cr = new CacheRequest();
+    cr.Add(AutomationElement.NameProperty);
+    cr.Add(AutomationElement.ClassNameProperty);
+    cr.Add(AutomationElement.BoundingRectangleProperty);
+    AutomationElementCollection els;
+    using (cr.Activate()) {
+      els = root.FindAll(TreeScope.Descendants, cond);
+    }
+    string fallback = null;
+    for (int i = 0; i < els.Count; i++) {
+      try {
+        AutomationElement e = els[i];
+        System.Windows.Rect r = e.Cached.BoundingRectangle;
+        if (r.Height <= 0 || r.Width <= 0) continue;
+        if (r.Y < topLimit || r.Y > bottomLimit) continue;
+        string name = e.Cached.Name;
+        if (string.IsNullOrWhiteSpace(name)) continue;
+        name = name.Trim();
+        string cls = e.Cached.ClassName;
+        if (cls != null && cls.IndexOf("truncate", StringComparison.OrdinalIgnoreCase) >= 0) return name;
+        if (fallback == null && name.Length <= 120) fallback = name;
+      } catch { }
+    }
+    return fallback;
+  }
+
+  static int[] ReadAnchor(IntPtr h) {
+    RECT qr;
+    if (!GetWindowRect(h, out qr)) return null;
+    uint dpi = GetDpiForWindow(h);
+    if (dpi == 0) dpi = 96;
+    double scale = dpi / 96.0;
+    int topLimit = qr.Bottom - (int)(150 * scale);
+    int bottomLimit = qr.Bottom - (int)(60 * scale);
+    AutomationElement root = AutomationElement.FromHandle(h);
+    if (root == null) return null;
+    PropertyCondition cond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button);
+    AutomationElementCollection els = root.FindAll(TreeScope.Descendants, cond);
+    for (int i = 0; i < els.Count; i++) {
+      try {
+        AutomationElement e = els[i];
+        System.Windows.Rect r = e.Current.BoundingRectangle;
+        if (r.Height <= 0 || r.Width <= 0) continue;
+        if (r.Y < topLimit || r.Y > bottomLimit) continue;
+        string name = e.Current.Name;
+        if (string.IsNullOrEmpty(name)) continue;
+        if (name.StartsWith("\u6a21\u578b") || name.StartsWith("Model")) {
+          return new int[] { (int)r.X, (int)r.Y, (int)r.Width, (int)r.Height };
+        }
+      } catch { }
+    }
+    return null;
+  }
+
+  static bool PollUi(IntPtr h) {
+    try {
+      if (!IsWindowVisible(h) || IsIconic(h)) return false;
+      if (GetForegroundWindow() != h) return false;
+      string title = ReadTitle(h);
+      bool changed;
+      lock (Gate) {
+        changed = !string.Equals(_title, title, StringComparison.Ordinal);
+        _title = title;
+      }
+      if (AnchorNeeded) {
+        int[] rect = null;
+        try { rect = ReadAnchor(h); } catch { rect = null; }
+        lock (Gate) { _anchor = rect; }
+      } else {
+        lock (Gate) { _anchor = null; }
+      }
+      return changed;
+    } catch { return false; }
+  }
+
+  static void FetchStats() {
+    string title;
+    lock (Gate) { title = _title; }
+    string url = BaseUrl;
+    if (string.IsNullOrEmpty(url)) url = "http://127.0.0.1:" + Port + "/stats";
+    if (!string.IsNullOrEmpty(title)) url += "?title=" + Uri.EscapeDataString(title);
+    try {
+      HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+      req.Proxy = null;
+      req.Timeout = 4000;
+      req.ReadWriteTimeout = 4000;
+      req.KeepAlive = false;
+      using (WebResponse resp = req.GetResponse())
+      using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
+        string body = sr.ReadToEnd();
+        lock (Gate) {
+          _statsBody = body;
+          _statsTitle = title;
+          _statsState = 1;
+          _statsError = null;
+          _statsStamp = DateTime.UtcNow.Ticks;
+          _statsAttempt++;
+        }
+      }
+    } catch (Exception ex) {
+      lock (Gate) {
+        _statsState = -1;
+        _statsError = ex.Message;
+        _statsStamp = DateTime.UtcNow.Ticks;
+        _statsAttempt++;
+      }
+    }
+  }
+
+  static void PollExtent(IntPtr h) {
+    try {
+      RECT qr;
+      if (!GetWindowRect(h, out qr)) return;
+      uint dpi = GetDpiForWindow(h);
+      if (dpi == 0) dpi = 96;
+      double scale = dpi / 96.0;
+      int bandTop = qr.Bottom - (int)(80 * scale);
+      AutomationElement root = AutomationElement.FromHandle(h);
+      if (root == null) return;
+      CacheRequest cr = new CacheRequest();
+      cr.Add(AutomationElement.BoundingRectangleProperty);
+      cr.Add(AutomationElement.ClassNameProperty);
+      AutomationElementCollection els;
+      using (cr.Activate()) { els = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
+      for (int i = 0; i < els.Count; i++) {
+        try {
+          string cls = els[i].Cached.ClassName;
+          if (cls == null) continue;
+          if (cls.IndexOf("min-h-[18px]", StringComparison.Ordinal) < 0) continue;
+          if (cls.IndexOf("flex-nowrap", StringComparison.Ordinal) < 0) continue;
+          System.Windows.Rect r = els[i].Cached.BoundingRectangle;
+          if (r.Width < 200 || r.Height < 10) continue;
+          if (r.Y < bandTop || r.Y > qr.Bottom) continue;
+          int l = (int)r.X;
+          int rr = (int)(r.X + r.Width);
+          if (l < qr.Left || rr > qr.Right) continue;
+          lock (Gate) { _extLeft = l; _extRight = rr; _extValid = true; }
+          return;
+        } catch { }
+      }
+    } catch { }
+  }
+
+  public static string GetTitle() { lock (Gate) { return _title; } }
+  public static int[] GetAnchor() { lock (Gate) { return _anchor; } }
+  public static long Attempt { get { lock (Gate) { return _statsAttempt; } } }
+  public static int StatsState { get { lock (Gate) { return _statsState; } } }
+  public static string StatsBody { get { lock (Gate) { return _statsBody; } } }
+  public static string StatsTitle { get { lock (Gate) { return _statsTitle; } } }
+  public static string StatsError { get { lock (Gate) { return _statsError; } } }
+  public static long StatsStampTicks { get { lock (Gate) { return _statsStamp; } } }
+  public static bool ExtentValid { get { lock (Gate) { return _extValid; } } }
+  public static int ExtentLeft { get { lock (Gate) { return _extLeft; } } }
+  public static int ExtentRight { get { lock (Gate) { return _extRight; } } }
+}
+'@
+
 # ---------- 配色（浅色 / 深色；深色与原生页脚文字/气泡一致） ----------
 $script:Palettes = @{
   light = @{ fg = "#757575"; icon = "#828282"; track = "#E6E6E6"; fill = "#3D3D3D"; warn = "#B26A09"; danger = "#C0392F"; ok = "#2E9E5B"; idle = "#B0B0B0"; bg = "#FFFFFF"; tipBg = "#FFFFFF"; tipBorder = "#D9D9D9"; tipFg = "#333333" }
@@ -244,9 +516,12 @@ $script:RingTrack2 = $null
 $script:RingFillPath2 = $null
 $script:RowRich1 = $null
 $script:RowRich2 = $null
+$script:RowRich3 = $null
 $script:RowSimple = $null
+$script:RowOff = $null
 $script:GearButton = $null
 $script:GearButton2 = $null
+$script:GearButton3 = $null
 $script:SegByKey = @{}
 $script:TipBorder = $null
 $script:TipText = $null
@@ -255,6 +530,7 @@ $script:Mode = "rich"
 $script:Config = $null
 $script:Menu = $null
 $script:LastStats = $null
+$script:ComposerAnchor = $null
 $script:Appearance = "dark"
 $script:FailCount = 0
 $script:HasStats = $false
@@ -271,6 +547,10 @@ $script:LastGeomKey = ""
 $script:DisplayedTitle = $null
 $script:HoverLogs = 0
 $script:TipCtxDetail = ""
+$script:LastStatsAttempt = 0
+$script:LastAppliedRaw = $null
+$script:LastPosKey = ""
+$script:DockedWidth = 0.0
 
 function New-IconPath([string]$data, [double]$strokeWidth) {
   $path = [System.Windows.Shapes.Path]::new()
@@ -318,7 +598,7 @@ $alertData = "M12,3 L22,20 H2 Z M12,9 V14 M12,17 h.01"
 $titleData = "M4,6 H20 M4,11 H14 M4,16 H20 M4,21 H10"
 $folderData = "M3,6 H9 L11,8 H21 V19 H3 Z"
 
-# 根容器：纵向堆叠多行。rich 模式两行（会话行 + 指标行），simple 模式一行（旧版 Token 状态栏）。
+# 根容器：纵向堆叠多行。rich 模式三行（会话行 + 耗时行 + 用量行），simple 模式一行（旧版 Token 状态栏）。
 $root = [System.Windows.Controls.StackPanel]::new()
 $root.Orientation = [System.Windows.Controls.Orientation]::Vertical
 $root.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
@@ -332,7 +612,7 @@ function New-Row {
   $row.Orientation = [System.Windows.Controls.Orientation]::Horizontal
   $row.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Center
   $row.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-  $row.Margin = [System.Windows.Thickness]::new(0, 1, 0, 1)
+  $row.Margin = [System.Windows.Thickness]::new(0, 0, 0, 0)
   return $row
 }
 function New-Segment {
@@ -423,7 +703,7 @@ $script:GearButton.ToolTip = (T "状态栏设置（右键底栏也可打开）" 
 [void]$script:RowRich1.Children.Add($script:GearButton)
 [void]$root.Children.Add($script:RowRich1)
 
-# ===== rich 模式 · 第 2 行：性能与用量 =====
+# ===== rich 模式 · 第 2 行：耗时与速度 =====
 $script:RowRich2 = New-Row
 
 # 模型与工具耗时
@@ -440,18 +720,30 @@ $script:TextSpeed = New-StatText "— tok/s"
 [void]$segSpeed.Children.Add($script:TextSpeed)
 [void]$script:RowRich2.Children.Add((Register-Seg "speed" $segSpeed))
 
+# AI 运行用时
+$segAI = New-Segment
+Add-SegIcon $segAI $hourglassData
+$script:TextAI = New-StatText (T "AI 用时 —" "AI —")
+[void]$segAI.Children.Add($script:TextAI)
+$segAI.Margin = [System.Windows.Thickness]::new(0, 0, 2, 0)
+[void]$script:RowRich2.Children.Add((Register-Seg "ai" $segAI))
+[void]$root.Children.Add($script:RowRich2)
+
+# ===== rich 模式 · 第 3 行：用量与上下文 =====
+$script:RowRich3 = New-Row
+
 # 输入/输出 token
 $segIO = New-Segment
 Add-SegIcon $segIO $databaseData
 $script:TextIO = New-StatText (T "入 — · 出 —" "in — · out —")
 [void]$segIO.Children.Add($script:TextIO)
-[void]$script:RowRich2.Children.Add((Register-Seg "io" $segIO))
+[void]$script:RowRich3.Children.Add((Register-Seg "io" $segIO))
 
 # 缓存命中率
 $segCache = New-Segment
 $script:TextCache = New-StatText (T "缓存命中 —" "cache hit —")
 [void]$segCache.Children.Add($script:TextCache)
-[void]$script:RowRich2.Children.Add((Register-Seg "cache" $segCache))
+[void]$script:RowRich3.Children.Add((Register-Seg "cache" $segCache))
 
 # 上下文圆环
 $segCtx = New-Segment
@@ -461,21 +753,14 @@ $script:RingFillPath = $ringA.Fill
 [void]$segCtx.Children.Add($ringA.Grid)
 $script:TextCtx = New-StatText "—"
 [void]$segCtx.Children.Add($script:TextCtx)
-[void]$script:RowRich2.Children.Add((Register-Seg "context" $segCtx))
-
-# AI 运行用时
-$segAI = New-Segment
-Add-SegIcon $segAI $hourglassData
-$script:TextAI = New-StatText (T "AI 用时 —" "AI —")
-[void]$segAI.Children.Add($script:TextAI)
-[void]$script:RowRich2.Children.Add((Register-Seg "ai" $segAI))
+[void]$script:RowRich3.Children.Add((Register-Seg "context" $segCtx))
 
 # 积分
 $segCredits = New-Segment
 Add-SegIcon $segCredits $tagData
 $script:TextCredits = New-StatText (T "积分 —" "credits —")
 [void]$segCredits.Children.Add($script:TextCredits)
-[void]$script:RowRich2.Children.Add((Register-Seg "credits" $segCredits))
+[void]$script:RowRich3.Children.Add((Register-Seg "credits" $segCredits))
 
 # 错误数
 $segErrors = New-Segment
@@ -483,8 +768,8 @@ Add-SegIcon $segErrors $alertData
 $script:TextErrors = New-StatText (T "错误 —" "errors —")
 [void]$segErrors.Children.Add($script:TextErrors)
 $segErrors.Margin = [System.Windows.Thickness]::new(0, 0, 2, 0)
-[void]$script:RowRich2.Children.Add((Register-Seg "errors" $segErrors))
-[void]$root.Children.Add($script:RowRich2)
+[void]$script:RowRich3.Children.Add((Register-Seg "errors" $segErrors))
+[void]$root.Children.Add($script:RowRich3)
 
 # ===== simple 模式：旧版 Token 状态栏（单行 3 段） =====
 $script:RowSimple = New-Row
@@ -516,6 +801,16 @@ $script:GearButton2.ToolTip = (T "状态栏设置（右键底栏也可打开）"
 $script:RowSimple.Visibility = [System.Windows.Visibility]::Collapsed
 [void]$root.Children.Add($script:RowSimple)
 
+# ===== off 模式：底栏关闭（原生页脚照常可用），只保留一个小齿轮入口以便随时重新开启 =====
+$script:RowOff = New-Row
+$script:GearButton3 = New-StatText ([string][char]0x2699)
+$script:GearButton3.Cursor = [System.Windows.Input.Cursors]::Hand
+$script:GearButton3.ToolTip = (T "底栏已关闭（使用原生底栏）· 点击重新开启" "Status bar hidden (native footer) · click to re-enable")
+$script:GearButton3.Opacity = 0.75
+[void]$script:RowOff.Children.Add($script:GearButton3)
+$script:RowOff.Visibility = [System.Windows.Visibility]::Collapsed
+[void]$root.Children.Add($script:RowOff)
+
 $script:Segments = @(
   $segStatus, $segModel, $segTitle, $segWorkspace, $segTurns,
   $segTime, $segSpeed, $segIO, $segCache, $segCtx, $segAI, $segCredits, $segErrors,
@@ -538,7 +833,8 @@ $script:SegDefs = @(
   @{ k = "errors"; zh = "错误数"; en = "Errors" }
 )
 $script:Row1Keys = @("status", "model", "title", "workspace", "turns")
-$script:Row2Keys = @("time", "speed", "io", "cache", "context", "ai", "credits", "errors")
+$script:Row2Keys = @("time", "speed", "ai")
+$script:Row3Keys = @("io", "cache", "context", "credits", "errors")
 
 $win = [System.Windows.Window]::new()
 $win.WindowStyle = [System.Windows.WindowStyle]::None
@@ -556,7 +852,7 @@ $win.Top = -10000
 # 不透明底色（与主题一致）：底栏比原生页脚控件宽时会盖住下方内容，避免透字。
 $script:BgBorder = [System.Windows.Controls.Border]::new()
 $script:BgBorder.CornerRadius = [System.Windows.CornerRadius]::new(8)
-$script:BgBorder.Padding = [System.Windows.Thickness]::new(10, 1, 10, 1)
+$script:BgBorder.Padding = [System.Windows.Thickness]::new(10, 0, 10, 0)
 $script:BgBorder.Child = $root
 $win.Content = $script:BgBorder
 
@@ -802,10 +1098,12 @@ function Apply-Config {
     $segs = $cfg.segments
   }
   $script:Mode = $mode
+  try { [QtsBg]::AnchorNeeded = ($mode -eq "off") } catch { }
   $vis = [System.Windows.Visibility]::Visible
   $col = [System.Windows.Visibility]::Collapsed
   $any1 = $false
   $any2 = $false
+  $any3 = $false
   foreach ($key in $script:Row1Keys) {
     $on = ($mode -eq "rich") -and (Test-SegOn $segs $key)
     if ($on) { $script:SegByKey[$key].Visibility = $vis; $any1 = $true } else { $script:SegByKey[$key].Visibility = $col }
@@ -814,9 +1112,15 @@ function Apply-Config {
     $on = ($mode -eq "rich") -and (Test-SegOn $segs $key)
     if ($on) { $script:SegByKey[$key].Visibility = $vis; $any2 = $true } else { $script:SegByKey[$key].Visibility = $col }
   }
+  foreach ($key in $script:Row3Keys) {
+    $on = ($mode -eq "rich") -and (Test-SegOn $segs $key)
+    if ($on) { $script:SegByKey[$key].Visibility = $vis; $any3 = $true } else { $script:SegByKey[$key].Visibility = $col }
+  }
   if ($any1) { $script:RowRich1.Visibility = $vis } else { $script:RowRich1.Visibility = $col }
   if ($any2) { $script:RowRich2.Visibility = $vis } else { $script:RowRich2.Visibility = $col }
+  if ($any3) { $script:RowRich3.Visibility = $vis } else { $script:RowRich3.Visibility = $col }
   if ($mode -eq "simple") { $script:RowSimple.Visibility = $vis } else { $script:RowSimple.Visibility = $col }
+  if ($mode -eq "off") { $script:RowOff.Visibility = $vis } else { $script:RowOff.Visibility = $col }
 }
 
 function Save-Config($newCfg) {
@@ -982,60 +1286,36 @@ function Get-SegmentTip([int]$seg) {
   return ""
 }
 
-function Get-DisplayedSessionTitle {
-  if (-not $script:UiaEnabled -or $script:QoderHwnd -eq [IntPtr]::Zero) { return $null }
-  try {
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($script:QoderHwnd)
-    if ($null -eq $root) { return $null }
-    $qr = [QtsNative+RECT]::new()
-    if (-not [QtsNative]::GetWindowRect($script:QoderHwnd, [ref]$qr)) { return $null }
-    $dpi = [QtsNative]::GetDpiForWindow($script:QoderHwnd)
-    if ($dpi -eq 0) { $dpi = 96 }
-    $scale = [double]$dpi / 96.0
-    $topLimit = $qr.Top + [int](24 * $scale)
-    $bottomLimit = $qr.Top + [int](124 * $scale)
-    $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
-    $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-    $fallback = $null
-    foreach ($e in $els) {
-      try {
-        $r = $e.Current.BoundingRectangle
-        if ($r.Height -le 0 -or $r.Width -le 0) { continue }
-        if ($r.Y -lt $topLimit -or $r.Y -gt $bottomLimit) { continue }
-        $name = $e.Current.Name
-        if ([string]::IsNullOrWhiteSpace($name)) { continue }
-        $name = $name.Trim()
-        $cls = [string]$e.Current.ClassName
-        # 聊天页头部的会话标题使用 truncate 样式；优先它，其次取标题带内第一个短文本
-        if ($cls -like '*truncate*') { return $name }
-        if ($fallback -eq $null -and $name.Length -le 120) { $fallback = $name }
-      } catch { }
-    }
-    return $fallback
-  } catch {
-    return $null
-  }
-}
-
 function Refresh-Stats {
   try {
-    $title = $null
-    try { $title = Get-DisplayedSessionTitle } catch { $title = $null }
+    $attempt = [QtsBg]::Attempt
+    if ($attempt -le 0) { return }
+    $ageSec = ([DateTime]::UtcNow.Ticks - [QtsBg]::StatsStampTicks) / 10000000.0
+    if ($ageSec -gt 12.0) { throw "stats worker stalled" }
+    if ($attempt -eq $script:LastStatsAttempt) { return }
+    $script:LastStatsAttempt = $attempt
+    $title = [QtsBg]::GetTitle()
     if ($title -ne $script:DisplayedTitle) {
       $script:DisplayedTitle = $title
       Write-Dbg ("displayed session title=" + $(if ($title) { $title } else { "<none>" }))
     }
-    $url = $script:StatsUrl
-    if ($title) { $url = $script:StatsUrl + "?title=" + [System.Uri]::EscapeDataString($title) }
-    $wc = [System.Net.WebClient]::new()
-    $wc.Proxy = $null
-    $wc.Encoding = [System.Text.Encoding]::UTF8
-    $json = $wc.DownloadString($url) | ConvertFrom-Json
-    $wc.Dispose()
+    $anchor = [QtsBg]::GetAnchor()
+    if ($null -ne $anchor -and $anchor.Length -ge 4) {
+      $script:ComposerAnchor = @{ Left = [int]$anchor[0]; Top = [int]$anchor[1]; Width = [int]$anchor[2]; Height = [int]$anchor[3] }
+    } else {
+      $script:ComposerAnchor = $null
+    }
+    if ([QtsBg]::StatsState -ne 1) { throw ([string][QtsBg]::StatsError) }
+    $raw = [QtsBg]::StatsBody
+    $queryTitle = [QtsBg]::StatsTitle
+    $json = $raw | ConvertFrom-Json
     $serverTitle = if ($json.title) { ([string]$json.title).Trim() } else { "" }
-    $script:TitleMatched = [bool]($title -and $serverTitle -and $title.Trim() -eq $serverTitle)
+    $script:TitleMatched = [bool]($queryTitle -and $serverTitle -and $queryTitle.Trim() -eq $serverTitle)
     $script:FailCount = 0
-    Apply-Stats $json
+    if ($raw -ne $script:LastAppliedRaw) {
+      $script:LastAppliedRaw = $raw
+      Apply-Stats $json
+    }
     Update-Position
   } catch {
     $script:FailCount++
@@ -1133,6 +1413,7 @@ function Update-Position {
     $newHwnd = [QtsNative]::FindQoderWindow()
     if ($newHwnd -ne [IntPtr]::Zero -and $newHwnd -ne $script:QoderHwnd) {
       $script:QoderHwnd = $newHwnd
+      try { [QtsBg]::Hwnd = $newHwnd } catch { }
       try {
         $helper = [System.Windows.Interop.WindowInteropHelper]::new($win)
         $helper.Owner = $newHwnd
@@ -1174,9 +1455,9 @@ function Update-Position {
     $script:CalibNext = [DateTime]::MinValue
   }
 
-  # 自适应缩放：叠加条宽于主窗口可用宽度时等比缩小，低至 0.6 倍仍放不下才隐藏。
+  # 自适应缩放：按内容宽度算（不含横向拓宽的背景），宽于可用宽度时等比缩小，低至 0.6 倍仍放不下才隐藏。
   $avail = $qW - [int](16 * $scale)
-  $baseW = $oW / [Math]::Max(0.1, $script:FitFactor)
+  $baseW = $root.ActualWidth * $scale
   $fit = if ($baseW -gt 0) { [Math]::Min(1.0, $avail / $baseW) } else { 1.0 }
   if ($fit -lt 0.6) { Hide-Overlay; return }
   if ([Math]::Abs($fit - $script:FitFactor) -gt 0.01) {
@@ -1184,13 +1465,45 @@ function Update-Position {
     $script:RootScale.ScaleX = $script:FontFactor * $fit
     $script:RootScale.ScaleY = $script:FontFactor * $fit
   }
-  $x = $qr.Left + [int](($qW - $oW) / 2)
+  # rich 模式：把叠加窗背景横向拉宽，盖住整条原生页脚（左侧“本地”到右侧上下文占比）
+  $dockW = 0.0
+  $dockX = 0
+  if ($script:Mode -eq "rich" -and [QtsBg]::ExtentValid) {
+    $pad = [int](14 * $scale)
+    $el = [int][QtsBg]::ExtentLeft - $pad
+    $er = [int][QtsBg]::ExtentRight + $pad
+    if ($el -lt $qr.Left + 4) { $el = $qr.Left + 4 }
+    if ($er -gt $qr.Right - 4) { $er = $qr.Right - 4 }
+    $wantDip = [Math]::Round(($er - $el) / $scale, 1)
+    if ($wantDip * $scale -ge ($baseW * $script:FitFactor - 2)) { $dockW = $wantDip; $dockX = $el }
+  }
+  if ($dockW -gt 0) {
+    if ([Math]::Abs($script:DockedWidth - $dockW) -gt 0.6) {
+      $script:DockedWidth = $dockW
+      $script:BgBorder.Width = $dockW
+    }
+  } elseif ($script:DockedWidth -gt 0) {
+    $script:DockedWidth = 0
+    $script:BgBorder.Width = [double]::NaN
+  }
+  $x = if ($dockW -gt 0) { $dockX } else { $qr.Left + [int](($qW - $oW) / 2) }
   $y = $qr.Bottom - [int]($script:RowCenterDip * $scale) - [int]($oH / 2)
-  $flags = 0x0001 -bor 0x0004 -bor 0x0010  # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
-  [void][QtsNative]::SetWindowPos($script:OverlayHwnd, [IntPtr]::Zero, $x, $y, 0, 0, $flags)
+  # off 模式：小齿轮入口停靠到输入框工具条（模型选择器按钮左侧），像输入框上的一个小图标；找不到锚点则退回底部居中
+  if ($script:Mode -eq "off" -and $null -ne $script:ComposerAnchor -and $script:ComposerAnchor.Width -gt 0) {
+    $anchor = $script:ComposerAnchor
+    $x = $anchor.Left - [int](8 * $scale) - $oW
+    $y = $anchor.Top + [int](($anchor.Height - $oH) / 2)
+    if ($x -lt $qr.Left + 4) { $x = $qr.Left + 4 }
+  }
+  $posKey = "$x,$y"
+  if ($posKey -ne $script:LastPosKey) {
+    $script:LastPosKey = $posKey
+    $flags = 0x0001 -bor 0x0004 -bor 0x0010  # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    [void][QtsNative]::SetWindowPos($script:OverlayHwnd, [IntPtr]::Zero, $x, $y, 0, 0, $flags)
+  }
 
-  # 仅当当前视图的页头标题匹配到本地会话时才显示（初始主界面无标题、设置页标题不匹配，均隐藏）；mode=off 时隐藏用原生页脚
-  if ($script:HasStats -and $script:FailCount -lt 2 -and $script:TitleMatched -and $script:Mode -ne "off") {
+  # 仅当当前视图的页头标题匹配到本地会话时才显示（初始主界面无标题、设置页标题不匹配，均隐藏）；mode=off 时只显示一个小齿轮入口
+  if ($script:HasStats -and $script:FailCount -lt 2 -and $script:TitleMatched) {
     Show-Overlay
     # 主窗口在前台且气泡未显示时校准行位置与缩放
     if ([DateTime]::Now -ge $script:CalibNext -and -not $script:TipShown -and [QtsNative]::GetForegroundWindow() -eq $script:QoderHwnd) {
@@ -1301,10 +1614,12 @@ function Update-Hover {
 $script:TrackTimer = [System.Windows.Threading.DispatcherTimer]::new()
 $script:StatsTimer = [System.Windows.Threading.DispatcherTimer]::new()
 $script:HoverTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$script:FastTimer = [System.Windows.Threading.DispatcherTimer]::new()
 function Stop-Timers {
   $script:TrackTimer.Stop()
   $script:StatsTimer.Stop()
   $script:HoverTimer.Stop()
+  $script:FastTimer.Stop()
 }
 function Stop-Overlay {
   Stop-Timers
@@ -1324,11 +1639,12 @@ $win.Add_SourceInitialized({
     [void][QtsNative]::SetWindowLongPtr($script:OverlayHwnd, -20, [IntPtr]$ex)
 
     $script:QoderHwnd = [QtsNative]::FindQoderWindow()
+    try { [QtsBg]::Hwnd = $script:QoderHwnd } catch { }
     Write-Dbg "initial qoder hwnd=$($script:QoderHwnd)"
     if ($script:QoderHwnd -ne [IntPtr]::Zero) { $helper.Owner = $script:QoderHwnd }
     Apply-Appearance "dark" 0.0
 
-    $script:TrackTimer.Interval = [TimeSpan]::FromMilliseconds(200)
+    $script:TrackTimer.Interval = [TimeSpan]::FromMilliseconds(250)
     $script:TrackTimer.Add_Tick({ Update-Position })
     $script:TrackTimer.Start()
 
@@ -1336,9 +1652,13 @@ $win.Add_SourceInitialized({
     $script:StatsTimer.Add_Tick({ Refresh-Stats })
     $script:StatsTimer.Start()
 
-    $script:HoverTimer.Interval = [TimeSpan]::FromMilliseconds(50)
+    $script:HoverTimer.Interval = [TimeSpan]::FromMilliseconds(100)
     $script:HoverTimer.Add_Tick({ Update-Hover })
     $script:HoverTimer.Start()
+
+    $script:FastTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+    $script:FastTimer.Add_Tick({ if ([QtsBg]::Attempt -ne $script:LastStatsAttempt -and [QtsBg]::Attempt -gt 0) { Refresh-Stats } })
+    $script:FastTimer.Start()
     Write-Dbg "timers started"
   } catch {
     Write-Dbg "source initialized failed: $($_.Exception.Message)"
@@ -1376,6 +1696,10 @@ $script:GearButton2.Add_MouseLeftButtonUp({
   param($s, $e)
   try { $e.Handled = $true; Open-SettingsMenu } catch { }
 })
+$script:GearButton3.Add_MouseLeftButtonUp({
+  param($s, $e)
+  try { $e.Handled = $true; Open-SettingsMenu } catch { }
+})
 
 $win.Show()
 $win.Visibility = [System.Windows.Visibility]::Hidden
@@ -1383,7 +1707,17 @@ $script:Visible = $false
 $tipWin.Show()
 $tipWin.Visibility = [System.Windows.Visibility]::Hidden
 $script:TipShown = $false
+[QtsBg]::Port = $Port
+[QtsBg]::BaseUrl = $script:StatsUrl
+[QtsBg]::Start()
 Refresh-Stats
 Update-Position
+$script:InitTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$script:InitTimer.Interval = [TimeSpan]::FromMilliseconds(800)
+$script:InitTimer.Add_Tick({
+  $script:InitTimer.Stop()
+  Refresh-Stats
+})
+$script:InitTimer.Start()
 
 [System.Windows.Threading.Dispatcher]::Run()
