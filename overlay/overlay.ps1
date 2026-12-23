@@ -246,6 +246,7 @@ $script:RowRich1 = $null
 $script:RowRich2 = $null
 $script:RowSimple = $null
 $script:GearButton = $null
+$script:GearButton2 = $null
 $script:SegByKey = @{}
 $script:TipBorder = $null
 $script:TipText = $null
@@ -506,6 +507,12 @@ $script:TextSimple3 = New-StatText "—"
 [void]$segS3.Children.Add($script:TextSimple3)
 $segS3.Margin = [System.Windows.Thickness]::new(0, 0, 2, 0)
 [void]$script:RowSimple.Children.Add($segS3)
+# 旧版模式同样保留设置齿轮，否则切过去后无法用鼠标切回
+$script:GearButton2 = New-StatText ([string][char]0x2699)
+$script:GearButton2.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
+$script:GearButton2.Cursor = [System.Windows.Input.Cursors]::Hand
+$script:GearButton2.ToolTip = (T "状态栏设置（右键底栏也可打开）" "Status bar settings (right-click the bar)")
+[void]$script:RowSimple.Children.Add($script:GearButton2)
 $script:RowSimple.Visibility = [System.Windows.Visibility]::Collapsed
 [void]$root.Children.Add($script:RowSimple)
 
@@ -1362,6 +1369,10 @@ $win.Add_MouseRightButtonUp({
   try { Open-SettingsMenu } catch { }
 })
 $script:GearButton.Add_MouseLeftButtonUp({
+  param($s, $e)
+  try { $e.Handled = $true; Open-SettingsMenu } catch { }
+})
+$script:GearButton2.Add_MouseLeftButtonUp({
   param($s, $e)
   try { $e.Handled = $true; Open-SettingsMenu } catch { }
 })
